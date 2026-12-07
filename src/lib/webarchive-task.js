@@ -4,7 +4,7 @@ const { getProjectScopeDomains, getPrimaryProjectDomain } = require("./project-d
 const { nowIso } = require("./utils");
 
 const WAYBACK_BASE = "https://web.archive.org/cdx/search/cdx";
-const WAYBACK_TIMEOUT_MS = 30000;
+const WAYBACK_TIMEOUT_MS = 90000;
 const WAYBACK_MAX_ROWS_PER_DOMAIN = 1200;
 const DOCUMENT_EXTENSIONS = ["pdf", "doc", "docx"];
 const DOCUMENT_FETCH_CONCURRENCY = 8;
@@ -55,7 +55,7 @@ function toArchiveUrl(timestamp, original) {
   if (!timestamp || !original) {
     return null;
   }
-  return `https://web.archive.org/web/${encodeURIComponent(timestamp)}/${original}`;
+  return `https://web.archive.org/web/${encodeURIComponent(timestamp)}id_/${original}`;
 }
 
 function parseWaybackTimestamp(rawTimestamp) {
@@ -327,8 +327,16 @@ async function fetchDocumentBuffer(url) {
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
     }
+    const contentType = response.headers.get("content-type") || "";
+    if (/text\/html/i.test(contentType)) {
+      throw new Error("Wayback returned HTML instead of the archived document");
+    }
     const arrayBuffer = await response.arrayBuffer();
-    return Buffer.from(arrayBuffer);
+    const buffer = Buffer.from(arrayBuffer);
+    if (buffer.length > 50 * 1024 * 1024) {
+      throw new Error("Archived document exceeds 50 MB");
+    }
+    return buffer;
   } finally {
     clearTimeout(timer);
   }
@@ -426,7 +434,16 @@ async function enrichDocumentMetadata(document) {
   }
 
   try {
-    const buffer = await fetchDocumentBuffer(document.archiveUrl);
+    const archiveUrl = toArchiveUrl(document.timestamp, document.url) || document.archiveUrl;
+    const buffer = await fetchDocumentBuffer(archiveUrl);
+    const valid = document.type === "pdf"
+      ? buffer.subarray(0, 1024).includes(Buffer.from("%PDF-"))
+      : document.type === "docx"
+        ? buffer.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))
+        : buffer.subarray(0, 8).equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]));
+    if (!valid) {
+      throw new Error("Wayback returned content that is not a valid document of the expected type");
+    }
     let metadata;
     if (document.type === "docx") {
       metadata = extractDocxMetadata(buffer);
@@ -594,15 +611,16 @@ async function enrichExistingWebArchiveDocuments(result, emit = null, options = 
   };
 }
 
-async function fetchWaybackRows(domain) {
+async function fetchWaybackRows(domain, documentOnly = false, exactUrl = null) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), WAYBACK_TIMEOUT_MS);
   const url =
-    `${WAYBACK_BASE}?url=${encodeURIComponent(`${domain}/`)}&matchType=domain` +
+    `${WAYBACK_BASE}?url=${encodeURIComponent(exactUrl || `${domain}/`)}` +
+    (exactUrl ? "" : "&matchType=domain") +
     "&output=json" +
     "&fl=timestamp,original,mimetype,statuscode,digest,length" +
     "&filter=statuscode:200" +
-    "&collapse=digest" +
+    (exactUrl ? "&collapse=urlkey" : documentOnly ? `&filter=${encodeURIComponent('original:.*\\.(pdf|doc|docx)([?#].*)?$')}&collapse=urlkey` : "&collapse=digest") +
     `&limit=${WAYBACK_MAX_ROWS_PER_DOMAIN}`;
 
   try {
@@ -641,6 +659,30 @@ async function fetchWaybackRows(domain) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function findDocumentCandidates(domain) {
+  const origin = `https://${domain}`;
+  const response = await fetch(`${origin}/sitemap.xml`, { signal: AbortSignal.timeout(15000) });
+  if (!response.ok) throw new Error(`Sitemap HTTP ${response.status}`);
+  const sitemap = await response.text();
+  const pages = Array.from(sitemap.matchAll(/<loc>\s*([^<]+)\s*<\/loc>/gi), (match) => match[1].replace(/&amp;/g, "&"))
+    .filter((url) => { try { return new URL(url).hostname === domain; } catch { return false; } })
+    .slice(0, 250);
+  const candidates = new Set(pages.filter((url) => detectDocumentType(url, "")));
+  await mapWithConcurrency(pages, 4, async (page) => {
+    if (detectDocumentType(page, "")) return;
+    try {
+      const pageResponse = await fetch(page, { signal: AbortSignal.timeout(12000) });
+      if (!pageResponse.ok || !/text\/html/i.test(pageResponse.headers.get("content-type") || "")) return;
+      const html = await pageResponse.text();
+      for (const match of html.matchAll(/href\s*=\s*["']([^"']+\.(?:pdf|docx?)(?:\?[^"']*)?)["']/gi)) {
+        const url = new URL(match[1].replace(/&amp;/g, "&"), page);
+        if (url.hostname === domain) candidates.add(url.href);
+      }
+    } catch { /* An individual page must not prevent other candidates from being checked. */ }
+  });
+  return Array.from(candidates).slice(0, 250);
 }
 
 function summarizeWayback(scopeDomains, rows) {
@@ -762,6 +804,7 @@ async function executeWebArchiveTask(projectId, onProgress) {
   }
 
   const allRows = [];
+  const warnings = [];
   for (let index = 0; index < scopeDomains.length; index += 1) {
     const domain = scopeDomains[index];
     await emit(
@@ -770,14 +813,42 @@ async function executeWebArchiveTask(projectId, onProgress) {
       index,
       scopeDomains.length,
     );
-    const rows = await fetchWaybackRows(domain);
-    allRows.push(...rows);
+    let rows = [];
+    let listingError = null;
+    try {
+      rows = await fetchWaybackRows(domain);
+      allRows.push(...rows);
+    } catch (error) {
+      listingError = error;
+      await emit(70, `Wayback listing unavailable: ${error.message}`, index, scopeDomains.length);
+    }
+    await emit(75, `Wayback document search: ${domain}`, index, scopeDomains.length);
+    try {
+      const documentRows = await fetchWaybackRows(domain, true);
+      allRows.push(...documentRows);
+    } catch (error) {
+      if (listingError) throw new AggregateError([listingError, error], `Wayback listing and document search failed for ${domain}`);
+      warnings.push(`Broad document search failed for ${domain}: ${error.message}; checking sitemap links individually`);
+      await emit(80, `Checking individual archived files: ${domain}`, index, scopeDomains.length);
+      try {
+        const candidates = await findDocumentCandidates(domain);
+        const matches = await mapWithConcurrency(candidates, 4, async (url) => {
+          try { return await fetchWaybackRows(domain, false, url); }
+          catch { return []; }
+        });
+        allRows.push(...matches.flat());
+        await emit(84, `Verified ${matches.filter((items) => items.length).length} archived files from ${candidates.length} links`, index, scopeDomains.length);
+      } catch (fallbackError) {
+        warnings.push(`Sitemap fallback failed for ${domain}: ${fallbackError.message}`);
+      }
+    }
   }
 
   const result = summarizeWayback(
     primaryDomain ? [primaryDomain, ...scopeDomains.filter((item) => item !== primaryDomain)] : scopeDomains,
     allRows,
   );
+  result.warnings = warnings;
   const enrichedResult = await enrichExistingWebArchiveDocuments(result, emit, { skipSuccessful: false });
 
   await emit(92, "Saving WebArchive results", scopeDomains.length, scopeDomains.length);

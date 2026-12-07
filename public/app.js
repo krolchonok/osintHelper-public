@@ -1822,6 +1822,7 @@
     return `
       <div class="stack-lg">
         <div class="hint">${escapeHtml(meta || "Результаты WebArchive")}</div>
+        ${Array.isArray(webarchiveData.warnings) && webarchiveData.warnings.length ? `<div class="hint" role="alert">Неполные результаты: ${escapeHtml(webarchiveData.warnings.join("; "))}. Ноль файлов не означает их отсутствия.</div>` : ""}
         <div class="data-stat-grid">${statCards}</div>
         <div class="stack-md">
           <div class="panel-header">
