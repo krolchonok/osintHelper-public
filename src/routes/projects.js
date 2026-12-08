@@ -949,10 +949,12 @@ function fetchRunEvents(runId, limit = 30) {
     }));
 }
 
-function fetchProjectSubdomains(projectId, options = {}) {
-  const { db } = getDbState();
-  const requestedPage = parsePositiveInt(options.page, 1);
-  const limit = normalizeSubdomainPageLimit(options.limit);
+/**
+ * WHERE clause (alias "s" = subdomains) for the subdomain list filter: text query over host / A-AAAA
+ * value prefix and "hide unresolved". Shared by the list endpoint and the exports so an export
+ * contains exactly the rows visible in the table.
+ */
+function buildSubdomainFilter(projectId, options = {}) {
   const query = String(options.q || "").trim().toLowerCase().slice(0, 200);
   const params = [projectId];
   let where = `s.project_id = ?${options.hideUnresolved ? ` AND ${HAS_ADDRESS_RECORD_SQL}` : ""}`;
@@ -964,6 +966,19 @@ function fetchProjectSubdomains(projectId, options = {}) {
     ))`;
     params.push(`%${escaped}%`, `${escaped}%`);
   }
+  return { where, params, filtered: Boolean(query || options.hideUnresolved) };
+}
+
+function readSubdomainFilterQuery(req) {
+  const flag = String(req.query.hideUnresolved || "");
+  return { q: req.query.q, hideUnresolved: flag === "1" || flag === "true" };
+}
+
+function fetchProjectSubdomains(projectId, options = {}) {
+  const { db } = getDbState();
+  const requestedPage = parsePositiveInt(options.page, 1);
+  const limit = normalizeSubdomainPageLimit(options.limit);
+  const { where, params } = buildSubdomainFilter(projectId, options);
   const total = Number(
     db.prepare(`SELECT COUNT(*) AS c FROM subdomains s WHERE ${where}`).get(...params)?.c || 0,
   );
@@ -1675,6 +1690,7 @@ router.get("/:id/export/domain-ip.csv", requireApiUser(), (req, res) => {
     return;
   }
 
+  const filter = buildSubdomainFilter(id, readSubdomainFilterQuery(req));
   const rows = db
     .prepare(`
       SELECT
@@ -1688,10 +1704,10 @@ router.get("/:id/export/domain-ip.csv", requireApiUser(), (req, res) => {
           AND value IS NOT NULL
           AND TRIM(value) <> ''
       ) r ON r.subdomain_id = s.id
-      WHERE s.project_id = ?
+      WHERE ${filter.where}
       ORDER BY s.host ASC, ip ASC
     `)
-    .all(id);
+    .all(...filter.params);
 
   const uniquePairs = new Set();
   const lines = ["domain;ip"];
@@ -1724,7 +1740,8 @@ router.get("/:id/export/subdomains.txt", requireApiUser(), (req, res) => {
     return;
   }
 
-  const rows = db.prepare("SELECT host FROM subdomains WHERE project_id = ? ORDER BY host ASC").all(id);
+  const filter = buildSubdomainFilter(id, readSubdomainFilterQuery(req));
+  const rows = db.prepare(`SELECT s.host FROM subdomains s WHERE ${filter.where} ORDER BY s.host ASC`).all(...filter.params);
   const hosts = Array.from(new Set(rows.map(r => String(r.host || "").trim()).filter(Boolean)));
 
   const fileName = `${buildProjectFileStem(project)}-subdomains.txt`;
@@ -1742,15 +1759,27 @@ router.get("/:id/export/ips.txt", requireApiUser(), (req, res) => {
     return;
   }
 
-  const rows = db.prepare(`
-    SELECT DISTINCT value
-    FROM dns_records
-    WHERE project_id = ?
-      AND record_type IN ('A', 'AAAA')
-      AND value IS NOT NULL
-      AND TRIM(value) <> ''
-    ORDER BY value ASC
-  `).all(id);
+  const filter = buildSubdomainFilter(id, readSubdomainFilterQuery(req));
+  const rows = filter.filtered
+    ? db.prepare(`
+        SELECT DISTINCT r.value
+        FROM dns_records r
+        JOIN subdomains s ON s.id = r.subdomain_id
+        WHERE ${filter.where}
+          AND r.record_type IN ('A', 'AAAA')
+          AND r.value IS NOT NULL
+          AND TRIM(r.value) <> ''
+        ORDER BY r.value ASC
+      `).all(...filter.params)
+    : db.prepare(`
+        SELECT DISTINCT value
+        FROM dns_records
+        WHERE project_id = ?
+          AND record_type IN ('A', 'AAAA')
+          AND value IS NOT NULL
+          AND TRIM(value) <> ''
+        ORDER BY value ASC
+      `).all(id);
   const ips = rows.map(r => String(r.value || "").trim()).filter(Boolean);
 
   const fileName = `${buildProjectFileStem(project)}-ips.txt`;

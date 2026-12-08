@@ -7,6 +7,7 @@ import {
   linkHandler,
   navigate,
   pid,
+  qs,
   runAffects,
   runStatus,
   runTitle,
@@ -59,6 +60,9 @@ export function ProjectPage({ id, tab, reloadProjects }) {
   const [drawerRun, setDrawerRun] = useState(null);
   const prevRuns = useRef(new Map());
   const sources = useSources(id);
+  // Subdomain table filter lives here so the header export can respect it (hidden rows are not exported).
+  const [subFilter, setSubFilter] = useState({ query: "", onlyResolved: false });
+  useEffect(() => setSubFilter({ query: "", onlyResolved: false }), [id]);
 
   const bump = useCallback((keys) => {
     setVersions((v) => {
@@ -163,8 +167,21 @@ export function ProjectPage({ id, tab, reloadProjects }) {
   );
 
   const ctx = useMemo(
-    () => ({ id, project, counts, versions, bump, startTask, sources, runs, openRun: setDrawerRun, reloadProject: loadProject }),
-    [id, project, counts, versions, startTask, sources, runs, loadProject],
+    () => ({
+      id,
+      project,
+      counts,
+      versions,
+      bump,
+      startTask,
+      sources,
+      runs,
+      openRun: setDrawerRun,
+      reloadProject: loadProject,
+      subFilter,
+      setSubFilter,
+    }),
+    [id, project, counts, versions, startTask, sources, runs, loadProject, subFilter],
   );
 
   if (error && !project) {
@@ -176,6 +193,10 @@ export function ProjectPage({ id, tab, reloadProjects }) {
   }
   if (!project) return <div class="page"><Loading /></div>;
 
+  const exportQuery = qs({ q: subFilter.query.trim(), hideUnresolved: subFilter.onlyResolved });
+  const exportHint = exportQuery
+    ? [subFilter.query.trim() && `поиск «${subFilter.query.trim()}»`, subFilter.onlyResolved && "только с IP"].filter(Boolean).join(", ")
+    : undefined;
   const active = runs.filter((r) => ACTIVE.has(r.status));
   const current = TABS.some(([key]) => key === tab) ? tab : "subdomains";
 
@@ -297,9 +318,9 @@ export function ProjectPage({ id, tab, reloadProjects }) {
             label="Экспорт"
             align="right"
             items={[
-              { label: "Поддомены (.txt)", onClick: () => download(`${pid(id)}/export/subdomains.txt`) },
-              { label: "IP-адреса (.txt)", onClick: () => download(`${pid(id)}/export/ips.txt`) },
-              { label: "Домен → IP (.csv)", onClick: () => download(`${pid(id)}/export/domain-ip.csv`) },
+              { label: "Поддомены (.txt)", hint: exportHint, onClick: () => download(`${pid(id)}/export/subdomains.txt${exportQuery}`) },
+              { label: "IP-адреса (.txt)", hint: exportHint, onClick: () => download(`${pid(id)}/export/ips.txt${exportQuery}`) },
+              { label: "Домен → IP (.csv)", hint: exportHint, onClick: () => download(`${pid(id)}/export/domain-ip.csv${exportQuery}`) },
             ]}
           />
           <Btn icon="trash" kind="ghost" aria-label="Удалить проект" title="Удалить проект" onClick={removeProject} />

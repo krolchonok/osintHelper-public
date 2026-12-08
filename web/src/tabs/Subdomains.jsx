@@ -30,8 +30,9 @@ function useDebounced(value, ms) {
 
 export function SubdomainsTab({ ctx }) {
   const { id, counts, versions, startTask, sources } = ctx;
-  const [query, setQuery] = useState("");
-  const [onlyResolved, setOnlyResolved] = useState(false);
+  const { query, onlyResolved } = ctx.subFilter;
+  const setQuery = (value) => ctx.setSubFilter((f) => ({ ...f, query: value }));
+  const setOnlyResolved = (value) => ctx.setSubFilter((f) => ({ ...f, onlyResolved: value }));
   const [limit, setLimit] = useState(() => Number(localStorage.getItem("sub.limit")) || 100);
   const [page, setPage] = useState(1);
   const [expanded, setExpanded] = useState(null);
