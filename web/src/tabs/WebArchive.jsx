@@ -228,9 +228,11 @@ export function WebArchiveTab({ ctx }) {
                           <td>{m.company || m.application || m.producer || <span class="muted">—</span>}</td>
                           <td class="mono small">{(m.emails || []).join(", ") || <span class="muted">—</span>}</td>
                           <td class="num mono nowrap">{fmtBytes(d.length)}</td>
-                          <td class="links">
-                            <Ext href={d.archiveUrl}>архив</Ext>
-                            <Ext href={d.url}>оригинал</Ext>
+                          <td>
+                            <div class="links nowrap">
+                              <Ext href={d.archiveUrl}>архив</Ext>
+                              <Ext href={d.url}>оригинал</Ext>
+                            </div>
                           </td>
                         </tr>
                       );

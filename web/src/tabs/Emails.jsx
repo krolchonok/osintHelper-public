@@ -202,12 +202,14 @@ export function EmailsTab({ ctx }) {
                     <td class="mono small">{(p.documentTypes || []).join(", ") || "—"}</td>
                     <td class="cell-wide small">{(p.titles || []).join(" | ") || "—"}</td>
                     <td class="small">{(p.companies || []).join(", ") || "—"}</td>
-                    <td class="links">
-                      {(p.urls || []).slice(0, 3).map((u, n) => (
-                        <Ext key={u} href={u}>
-                          файл {n + 1}
-                        </Ext>
-                      ))}
+                    <td>
+                      <div class="links nowrap">
+                        {(p.urls || []).slice(0, 3).map((u, n) => (
+                          <Ext key={u} href={u}>
+                            файл {n + 1}
+                          </Ext>
+                        ))}
+                      </div>
                     </td>
                   </tr>
                 ))}

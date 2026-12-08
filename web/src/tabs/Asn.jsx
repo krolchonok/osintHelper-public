@@ -104,24 +104,26 @@ export function AsnTab({ ctx }) {
                       <td class="w-check">
                         <input type="checkbox" aria-label={`Выбрать ${key}`} checked={sel.has(key)} onChange={() => toggle(key)} />
                       </td>
-                      <td class="mono strong">{a.asn || "—"}</td>
+                      <td class="mono strong nowrap">{a.asn || "—"}</td>
                       <td>{a.org || "—"}</td>
-                      <td class="mono">
+                      <td class="mono nowrap">
                         {a.country || "—"} · {a.rir || "—"}
                       </td>
-                      <td>
+                      <td class="chips-nowrap">
                         <Chips items={a.cidrs || []} max={3} />
                       </td>
-                      <td>
+                      <td class="chips-nowrap">
                         <Chips items={a.ips || []} max={3} />
                       </td>
                       <td>
                         <Chips items={a.hosts || []} max={3} />
                       </td>
-                      <td class="links">
-                        {a.ownerUrl && <Ext href={a.ownerUrl}>компания</Ext>}
-                        {a.site && <Ext href={a.site.startsWith("http") ? a.site : `https://${a.site}`}>сайт</Ext>}
-                        <Ext href={a.ownerSourceUrl || (num ? `https://2ip.io/as/${num}/` : "")}>2ip</Ext>
+                      <td>
+                        <div class="links nowrap">
+                          {a.ownerUrl && <Ext href={a.ownerUrl}>компания</Ext>}
+                          {a.site && <Ext href={a.site.startsWith("http") ? a.site : `https://${a.site}`}>сайт</Ext>}
+                          <Ext href={a.ownerSourceUrl || (num ? `https://2ip.io/as/${num}/` : "")}>2ip</Ext>
+                        </div>
                       </td>
                     </tr>
                   );
