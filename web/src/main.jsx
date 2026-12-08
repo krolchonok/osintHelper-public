@@ -87,6 +87,19 @@ function Shell({ user, route, onLogout }) {
     return list.filter((p) => `${p.name} ${(p.domains || []).join(" ")}`.toLowerCase().includes(q));
   }, [projects, filter]);
 
+  const [theme, setTheme] = useState(() => document.documentElement.dataset.theme || "light");
+  const toggleTheme = () => {
+    const next = theme === "dark" ? "light" : "dark";
+    if (next === "dark") document.documentElement.dataset.theme = "dark";
+    else delete document.documentElement.dataset.theme;
+    try {
+      localStorage.setItem("osint-theme", next);
+    } catch {
+      /* ignore */
+    }
+    setTheme(next);
+  };
+
   const logout = async () => {
     try {
       await api("/api/auth/logout", { method: "POST" });
@@ -169,7 +182,16 @@ function Shell({ user, route, onLogout }) {
             <span class="mono" title={user.role}>
               {user.login}
             </span>
-            <Btn small icon="logout" aria-label="Выйти" title="Выйти" onClick={logout} />
+            <span class="rail-user-actions">
+              <Btn
+                small
+                icon={theme === "dark" ? "sun" : "moon"}
+                aria-label={theme === "dark" ? "Светлая тема" : "Тёмная тема"}
+                title={theme === "dark" ? "Светлая тема" : "Тёмная тема"}
+                onClick={toggleTheme}
+              />
+              <Btn small icon="logout" aria-label="Выйти" title="Выйти" onClick={logout} />
+            </span>
           </div>
         </div>
       </aside>
