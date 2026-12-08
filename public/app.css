@@ -1779,6 +1779,91 @@ body.ui-theme-bright .error-cell {
   letter-spacing: 0.05em;
 }
 
+.webarchive-view-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 12px;
+}
+
+.webarchive-records {
+  display: grid;
+  gap: 10px;
+}
+
+.webarchive-record {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(12, 23, 31, .45);
+}
+
+.webarchive-record > summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  cursor: pointer;
+  padding: 14px;
+  min-width: 0;
+}
+
+.webarchive-record > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.webarchive-record-title {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+
+.webarchive-record-body {
+  padding: 0 16px 16px;
+  border-top: 1px solid var(--line);
+}
+
+.webarchive-fields {
+  margin: 12px 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
+  gap: 1px;
+  background: var(--line);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.webarchive-field {
+  padding: 10px 12px;
+  background: var(--surface, #111e27);
+  min-width: 0;
+}
+
+.webarchive-field dt {
+  font-size: .73rem;
+  color: var(--text-faint);
+  margin-bottom: 4px;
+}
+
+.webarchive-field dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.webarchive-record-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+@media (max-width: 600px) {
+  .webarchive-record > summary { flex-wrap: wrap; }
+  .webarchive-record > summary .hint { width: 100%; }
+}
+
 .webarchive-metadata-cell {
   min-width: 320px;
   max-width: 520px;

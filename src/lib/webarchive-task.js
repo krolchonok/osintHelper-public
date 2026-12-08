@@ -611,9 +611,9 @@ async function enrichExistingWebArchiveDocuments(result, emit = null, options = 
   };
 }
 
-async function fetchWaybackRows(domain, documentOnly = false, exactUrl = null) {
+async function fetchWaybackRows(domain, documentOnly = false, exactUrl = null, years = null) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), WAYBACK_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), exactUrl ? WAYBACK_TIMEOUT_MS : 240000);
   const url =
     `${WAYBACK_BASE}?url=${encodeURIComponent(exactUrl || `${domain}/`)}` +
     (exactUrl ? "" : "&matchType=domain") +
@@ -621,20 +621,28 @@ async function fetchWaybackRows(domain, documentOnly = false, exactUrl = null) {
     "&fl=timestamp,original,mimetype,statuscode,digest,length" +
     "&filter=statuscode:200" +
     (exactUrl ? "&collapse=urlkey" : documentOnly ? `&filter=${encodeURIComponent('original:.*\\.(pdf|doc|docx)([?#].*)?$')}&collapse=urlkey` : "&collapse=digest") +
+    (years ? `&from=${years[0]}&to=${years[1]}` : "") +
     `&limit=${WAYBACK_MAX_ROWS_PER_DOMAIN}`;
 
   try {
-    const response = await fetch(url, {
-      method: "GET",
-      signal: controller.signal,
-      headers: {
-        Accept: "application/json",
-        "User-Agent": "osintHelper/1.0",
-      },
-    });
+    let response;
+    const maxAttempts = years ? 2 : 3;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      response = await fetch(url, {
+        method: "GET",
+        signal: controller.signal,
+        headers: {
+          Accept: "application/json",
+          "User-Agent": "osintHelper/1.0",
+        },
+      });
+      if (![502, 503, 504].includes(response.status) || attempt === maxAttempts - 1) break;
+      await response.body?.cancel();
+      await new Promise((resolve) => setTimeout(resolve, (attempt + 1) * 1500));
+    }
     const text = await response.text();
     if (!response.ok) {
-      throw new Error(`Wayback request failed with HTTP ${response.status}`);
+      throw new Error(`Wayback CDX HTTP ${response.status} (${response.headers.get("server") || "unknown gateway"}, ${response.headers.get("x-be") || "unknown backend"})`);
     }
 
     let data;
@@ -689,7 +697,7 @@ function summarizeWayback(scopeDomains, rows) {
   const hosts = new Set();
   const uniqueUrls = new Set();
   const documentStats = { pdf: 0, doc: 0, docx: 0 };
-  const documents = [];
+  const documentByUrl = new Map();
   let earliestCapture = null;
   let latestCapture = null;
 
@@ -714,9 +722,8 @@ function summarizeWayback(scopeDomains, rows) {
     }
 
     const documentType = detectDocumentType(row.original, row.mimetype);
-    if (documentType) {
-      documentStats[documentType] += 1;
-      documents.push({
+    if (documentType && (!documentByUrl.has(row.original) || row.timestamp > documentByUrl.get(row.original).timestamp)) {
+      documentByUrl.set(row.original, {
         type: documentType,
         url: row.original,
         host: host || null,
@@ -730,6 +737,8 @@ function summarizeWayback(scopeDomains, rows) {
     }
   }
 
+  const documents = Array.from(documentByUrl.values());
+  for (const document of documents) documentStats[document.type] += 1;
   documents.sort((left, right) => String(right.capturedAt || "").localeCompare(String(left.capturedAt || "")));
 
   const recentUrls = rows
@@ -827,19 +836,37 @@ async function executeWebArchiveTask(projectId, onProgress) {
       const documentRows = await fetchWaybackRows(domain, true);
       allRows.push(...documentRows);
     } catch (error) {
-      if (listingError) throw new AggregateError([listingError, error], `Wayback listing and document search failed for ${domain}`);
-      warnings.push(`Broad document search failed for ${domain}: ${error.message}; checking sitemap links individually`);
-      await emit(80, `Checking individual archived files: ${domain}`, index, scopeDomains.length);
-      try {
-        const candidates = await findDocumentCandidates(domain);
-        const matches = await mapWithConcurrency(candidates, 4, async (url) => {
-          try { return await fetchWaybackRows(domain, false, url); }
-          catch { return []; }
-        });
-        allRows.push(...matches.flat());
-        await emit(84, `Verified ${matches.filter((items) => items.length).length} archived files from ${candidates.length} links`, index, scopeDomains.length);
-      } catch (fallbackError) {
-        warnings.push(`Sitemap fallback failed for ${domain}: ${fallbackError.message}`);
+      await emit(78, `Wayback gateway failed; searching by year: ${domain}`, index, scopeDomains.length);
+      const firstYear = rows.length ? Math.min(...rows.map((row) => Number(row.timestamp.slice(0, 4))).filter(Number.isFinite)) : 2000;
+      const lastYear = new Date().getUTCFullYear();
+      const windows = [];
+      for (let year = firstYear; year <= lastYear; year += 4) {
+        windows.push([year, Math.min(year + 3, lastYear)]);
+      }
+      const slices = await mapWithConcurrency(windows, 2, async (years) => {
+        try { return { rows: await fetchWaybackRows(domain, true, null, years) }; }
+        catch (cause) { return { error: `${years[0]}-${years[1]}: ${cause.message}` }; }
+      });
+      allRows.push(...slices.flatMap((slice) => slice.rows || []));
+      const failedSlices = slices.filter((slice) => slice.error);
+      if (failedSlices.length) {
+        warnings.push(`Wayback CDX ${domain}: ${failedSlices.map((slice) => slice.error).join('; ')}; results are incomplete`);
+      }
+      if (listingError && slices.every((slice) => slice.error)) {
+        throw new AggregateError([listingError, error], `Wayback listing and document search failed for ${domain}`);
+      }
+      if (failedSlices.length) {
+        await emit(80, `Checking sitemap links for missing archive ranges: ${domain}`, index, scopeDomains.length);
+        try {
+          const candidates = await findDocumentCandidates(domain);
+          const matches = await mapWithConcurrency(candidates, 4, async (url) => {
+            try { return await fetchWaybackRows(domain, false, url); }
+            catch { return []; }
+          });
+          allRows.push(...matches.flat());
+        } catch (fallbackError) {
+          warnings.push(`Sitemap fallback failed for ${domain}: ${fallbackError.message}`);
+        }
       }
     }
   }
@@ -914,4 +941,5 @@ async function executeWebArchiveMetadataTask(projectId, onProgress) {
 module.exports = {
   executeWebArchiveTask,
   executeWebArchiveMetadataTask,
+  fetchWaybackRows,
 };

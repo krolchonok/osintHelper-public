@@ -22,6 +22,16 @@ const {
 const router = express.Router();
 const SUBDOMAIN_PAGE_LIMITS = new Set([100, 250, 500]);
 const DEFAULT_SUBDOMAIN_PAGE_LIMIT = 100;
+// Keep filtering and deletion consistent: an empty address or TXT/CNAME alone
+// does not count as a successful IP resolution. LIMIT 1 also prevents SQLite
+// 3.51's EXISTS-to-JOIN optimization from applying OFFSET per DNS record.
+const HAS_ADDRESS_RECORD_SQL = `EXISTS (
+  SELECT 1 FROM dns_records d
+  WHERE d.project_id = s.project_id AND d.subdomain_id = s.id
+    AND d.record_type IN ('A', 'AAAA')
+    AND d.value IS NOT NULL AND TRIM(d.value) <> ''
+  LIMIT 1
+)`;
 
 function parsePositiveInt(raw, fallback) {
   const value = Number.parseInt(String(raw || ""), 10);
@@ -911,8 +921,9 @@ function fetchProjectSubdomains(projectId, options = {}) {
   const { db } = getDbState();
   const requestedPage = parsePositiveInt(options.page, 1);
   const limit = normalizeSubdomainPageLimit(options.limit);
+  const where = `s.project_id = ?${options.hideUnresolved ? ` AND ${HAS_ADDRESS_RECORD_SQL}` : ""}`;
   const total = Number(
-    db.prepare("SELECT COUNT(*) AS c FROM subdomains WHERE project_id = ?").get(projectId)?.c || 0,
+    db.prepare(`SELECT COUNT(*) AS c FROM subdomains s WHERE ${where}`).get(projectId)?.c || 0,
   );
   const totalPages = Math.max(1, Math.ceil(total / limit));
   const page = Math.max(1, Math.min(requestedPage, totalPages));
@@ -920,10 +931,10 @@ function fetchProjectSubdomains(projectId, options = {}) {
 
   const rows = db
     .prepare(`
-      SELECT id, host, is_root, created_at, updated_at
-      FROM subdomains
-      WHERE project_id = ?
-      ORDER BY host ASC
+      SELECT s.id, s.host, s.is_root, s.created_at, s.updated_at
+      FROM subdomains s
+      WHERE ${where}
+      ORDER BY s.host ASC
       LIMIT ? OFFSET ?
     `)
     .all(projectId, limit, offset);
@@ -958,6 +969,7 @@ function fetchProjectSubdomains(projectId, options = {}) {
         SELECT id, subdomain_id, resolver, record_type, value, data_json, created_at
         FROM dns_records
         WHERE subdomain_id IN (${placeholders}) AND record_type IN ('A', 'AAAA')
+          AND value IS NOT NULL AND TRIM(value) <> ''
         ORDER BY created_at DESC
       `)
       .all(...subdomainIds);
@@ -1455,7 +1467,8 @@ router.get("/:id/subdomains", requireApiUser(), (req, res) => {
 
   const page = parsePositiveInt(req.query.page, 1);
   const limit = normalizeSubdomainPageLimit(req.query.limit);
-  const payload = fetchProjectSubdomains(id, { page, limit });
+  const hideUnresolved = req.query.hideUnresolved === "1" || req.query.hideUnresolved === "true";
+  const payload = fetchProjectSubdomains(id, { page, limit, hideUnresolved });
   res.json(payload);
 });
 
@@ -1807,15 +1820,10 @@ router.post("/:id/subdomains/clear-unresolved", requireApiUser(), (req, res) => 
   }
 
   const result = db.prepare(`
-    DELETE FROM subdomains
-    WHERE project_id = ? AND is_root = 0
-      AND id NOT IN (
-        SELECT DISTINCT subdomain_id
-        FROM dns_records
-        WHERE project_id = ?
-          AND record_type IN ('A', 'AAAA')
-      )
-  `).run(id, id);
+    DELETE FROM subdomains AS s
+    WHERE s.project_id = ? AND s.is_root = 0
+      AND NOT ${HAS_ADDRESS_RECORD_SQL}
+  `).run(id);
 
   res.json({ ok: true, deleted: result.changes });
 });

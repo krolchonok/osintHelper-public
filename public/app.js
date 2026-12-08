@@ -1291,14 +1291,18 @@
       const providers = Array.isArray(domainReport.providers) ? domainReport.providers : [];
       const rows = providers
         .map((p) => {
-          const statusClass = p.status >= 200 && p.status < 300 ? "pill-done" : "pill-failed";
+          const statusClass = (!p.outcome || p.outcome === "success") && p.status >= 200 && p.status < 300 ? "pill-done" : "pill-failed";
+          const outcomeLabels = { success: "OK", partial: "Частично", error: "Ошибка", skipped: "Пропущен" };
+          const statusText = p.outcome ? `${outcomeLabels[p.outcome] || p.outcome} · ${p.status ?? "—"}` : String(p.status ?? "—");
+          const warnings = Array.isArray(p.warnings) ? p.warnings.map(w => `<div class="hint">${escapeHtml(w)}</div>`).join("") : "";
+          const timing = p.attempts != null ? `<div class="hint">Запросов: ${Number(p.attempts) || 0} · ${Number(p.elapsedMs) || 0} мс</div>` : "";
           const errorText = p.error ? ` <span class="hint">(${escapeHtml(p.error)})</span>` : "";
           const antiBotText = p.antiBot ? ` <span class="pill tiny danger">CAPTCHA</span>` : "";
           return `
           <tr>
             <td>${escapeHtml(p.name)}</td>
-            <td><span class="pill tiny ${statusClass}">${p.status}</span>${antiBotText}${errorText}</td>
-            <td>${p.count}</td>
+            <td><span class="pill tiny ${statusClass}">${escapeHtml(statusText)}</span>${antiBotText}${errorText}${warnings}${timing}</td>
+            <td>${Number(p.count) || 0}</td>
           </tr>
         `;
         })
@@ -1307,6 +1311,7 @@
       return `
         <div class="stack-sm" style="margin-top:16px">
           <div class="hint mono" style="font-size:12px">${escapeHtml(domainReport.domain)}</div>
+          ${domainReport.mode ? `<div class="hint">Только сторонние источники; доступность хостов не проверялась. ${domainReport.partial ? "Покрытие ограничено — см. ошибки и предупреждения." : "Полнота списка не гарантируется."} ${escapeHtml(domainReport.checkedAt || "")}</div>` : ""}
           <div class="table-wrap">
             <table class="table" style="font-size:13px">
               <thead>
@@ -1708,7 +1713,7 @@
     return "Файл IntelX";
   }
 
-  function buildWebArchiveTable(webarchiveData) {
+  function buildWebArchiveTable(webarchiveData, activeView = "documents") {
     if (!webarchiveData) {
       return '<p class="hint">Данные WebArchive еще не загружены. Запустите задачу WebArchive, чтобы сохранить результаты в проект.</p>';
     }
@@ -1751,6 +1756,41 @@
 
     const documents = Array.isArray(webarchiveData.documents) ? webarchiveData.documents : [];
     const recentUrls = Array.isArray(webarchiveData.recentUrls) ? webarchiveData.recentUrls : [];
+    const metadataLabels = {
+      author: "Автор", lastModifiedBy: "Последний редактор", title: "Название", subject: "Тема",
+      description: "Описание", keywords: "Ключевые слова", category: "Категория", contentStatus: "Статус содержимого",
+      language: "Язык", revision: "Ревизия", createdAt: "Создан", modifiedAt: "Изменён",
+      company: "Компания", manager: "Менеджер", application: "Приложение", appVersion: "Версия приложения",
+      pages: "Страниц", words: "Слов", characters: "Символов", lines: "Строк", paragraphs: "Абзацев",
+      producer: "Производитель PDF", emails: "Почтовые адреса",
+    };
+    const metadataRows = documents.map((item) => {
+      const extracted = Object.entries(item.metadata || {}).filter(([, value]) => value != null && value !== "" && (!Array.isArray(value) || value.length));
+      const entries = [
+        ...extracted,
+        ...[["MIME", item.mimetype], ["Размер (байт)", item.length], ["Дайджест", item.digest], ["Время снимка", item.timestamp]]
+          .filter(([, value]) => value != null && value !== ""),
+      ];
+      const fields = entries.map(([key, value]) => `
+        <div class="webarchive-field">
+          <dt>${escapeHtml(metadataLabels[key] || key)}</dt>
+          <dd>${escapeHtml(Array.isArray(value) ? value.join(", ") : typeof value === "object" ? JSON.stringify(value) : String(value))}</dd>
+        </div>`).join("");
+      const filename = (() => { try { return decodeURIComponent(new URL(item.url).pathname.split("/").pop() || item.url); } catch { return item.url || "Без названия"; } })();
+      return `<details class="webarchive-record">
+        <summary><span class="pill tiny mono">${escapeHtml(String(item.type || "-").toUpperCase())}</span><span class="webarchive-record-title">${escapeHtml(filename)}</span><span class="hint">${escapeHtml(formatDate(item.capturedAt))}</span></summary>
+        <div class="webarchive-record-body">
+          <div class="hint">${escapeHtml(item.host || "-")} · ${escapeHtml(item.metadataStatus || "Не обработан")}</div>
+          ${item.metadataError ? `<p role="alert">${escapeHtml(item.metadataError)}</p>` : ""}
+          ${extracted.length ? "" : '<p class="hint">В этом файле заполненные метаданные не обнаружены.</p>'}
+          <dl class="webarchive-fields">${fields}</dl>
+          <div class="webarchive-record-links">
+            ${item.archiveUrl ? `<a href="${escapeHtml(item.archiveUrl)}" target="_blank" rel="noopener noreferrer">Архивная копия</a>` : ""}
+            ${item.url ? `<a href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">Исходный URL</a>` : ""}
+          </div>
+        </div>
+      </details>`;
+    }).join("");
 
     const documentRows = documents.length
       ? documents
@@ -1824,7 +1864,10 @@
         <div class="hint">${escapeHtml(meta || "Результаты WebArchive")}</div>
         ${Array.isArray(webarchiveData.warnings) && webarchiveData.warnings.length ? `<div class="hint" role="alert">Неполные результаты: ${escapeHtml(webarchiveData.warnings.join("; "))}. Ноль файлов не означает их отсутствия.</div>` : ""}
         <div class="data-stat-grid">${statCards}</div>
-        <div class="stack-md">
+        <nav class="webarchive-view-nav" aria-label="Разделы WebArchive">
+          ${[["documents", "Документы"], ["metadata", "Все метаданные"], ["urls", "Последние URL"]].map(([view, label]) => `<button type="button" class="btn ${activeView === view ? "btn-primary" : "btn-ghost"}" data-webarchive-view="${view}" aria-pressed="${activeView === view}">${label}</button>`).join("")}
+        </nav>
+        <div class="stack-md" ${activeView === "documents" ? "" : "hidden"}>
           <div class="panel-header">
             <h3>Документы</h3>
             <p>PDF, DOC, DOCX из Wayback</p>
@@ -1852,7 +1895,14 @@
             </table>
           </div>
         </div>
-        <div class="stack-md">
+        <section class="stack-md" aria-label="Все метаданные документов" ${activeView === "metadata" ? "" : "hidden"}>
+          <div class="panel-header">
+            <h3>Все метаданные</h3>
+            <p>Все заполненные поля каждого документа; раскройте файл, чтобы увидеть значения и источник.</p>
+          </div>
+          <div class="webarchive-records">${metadataRows || '<p class="hint">Документы пока не найдены. Запустите WebArchive.</p>'}</div>
+        </section>
+        <div class="stack-md" ${activeView === "urls" ? "" : "hidden"}>
           <div class="panel-header">
             <h3>Последние URL</h3>
             <p>Сводка по снимкам Wayback</p>
@@ -2697,6 +2747,7 @@
     let subdomains = [];
     let vtDeepData = null;
     let webarchiveData = project.webarchive || null;
+    let activeWebarchiveView = "documents";
     let dorkStatsData = project.dorkStats || null;
     let intelxData = null;
     let emailData = project.emails || null;
@@ -2732,7 +2783,11 @@
     let timelineClusterize = null;
     let subdomainsFilterFrame = null;
     let subdomainsFilterTimer = null;
+    const hideUnresolvedStorageKey = `subdomains-hide-unresolved:${projectId}`;
     let hideUnresolvedSubdomains = false;
+    try {
+      hideUnresolvedSubdomains = window.localStorage.getItem(hideUnresolvedStorageKey) === "1";
+    } catch { /* Filtering still works when browser storage is unavailable. */ }
     const completedDataRefreshKeys = new Set();
     let disposed = false;
     const projectDomainCount = projectDomains.length;
@@ -2854,9 +2909,9 @@
               <div class="toolbar-row project-panel-toolbar">
                 <div class="toolbar-cluster toolbar-cluster-fill">
                   <input id="subdomains-search-input" class="text-input mono" type="search" placeholder="Поиск по поддоменам на текущей странице" />
-                  <label class="toggle">
-                    <input id="subdomains-hide-unresolved" type="checkbox" />
-                    Скрыть нерезолвленные
+                  <label class="toggle" title="Скрыть во всём списке хосты без сохранённых IP (A/AAAA), не удаляя их из проекта">
+                    <input id="subdomains-hide-unresolved" type="checkbox" ${hideUnresolvedSubdomains ? "checked" : ""} />
+                    Скрыть нерезолвленные (без IP)
                   </label>
                 </div>
                 <div class="toolbar-cluster">
@@ -2869,6 +2924,7 @@
                 <div class="toolbar-cluster">
                   <button class="btn btn-ghost" id="export-domain-ip-csv-btn" type="button">${ICON_DOWNLOAD}<span>CSV domain;ip</span></button>
                   <button class="btn btn-ghost" id="subdomains-export-table-csv-btn" type="button">${ICON_DOWNLOAD}<span>CSV таблица</span></button>
+                  <button class="btn btn-danger" id="clear-unresolved-btn" type="button" title="Удалить из всего проекта поддомены без сохранённых A/AAAA. Корневые домены сохранятся.">${ICON_DELETE}<span>Удалить нерезолвленные</span></button>
                 </div>
               </div>
             </div>
@@ -2904,7 +2960,6 @@
                     <div class="toolbar-cluster toolbar-cluster-danger">
                       <button class="btn btn-ghost" id="export-selected-csv-btn" type="button">${ICON_DOWNLOAD}<span>Экспорт выбранных</span></button>
                       <button class="btn btn-danger" id="delete-selected-btn" type="button">${ICON_DELETE}<span>Удалить выбранные</span></button>
-                      <button class="btn btn-danger" id="clear-unresolved-btn" type="button">${ICON_DELETE}<span>Очистить нерезолвленные</span></button>
                       <button class="btn btn-danger" id="subdomain-delete-all-btn" type="button">${ICON_DELETE}<span>Удалить все</span></button>
                     </div>
                   </div>
@@ -3641,9 +3696,17 @@
 
     function renderWebArchive() {
       webarchiveExportCsvBtn.disabled = !webarchiveData;
-      webarchiveTableRoot.innerHTML = buildWebArchiveTable(webarchiveData);
+      webarchiveTableRoot.innerHTML = buildWebArchiveTable(webarchiveData, activeWebarchiveView);
       setWebarchiveMessage("", "");
     }
+
+    webarchiveTableRoot.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-webarchive-view]");
+      if (!button || !webarchiveTableRoot.contains(button)) return;
+      activeWebarchiveView = button.dataset.webarchiveView;
+      renderWebArchive();
+      webarchiveTableRoot.querySelector(`[data-webarchive-view="${activeWebarchiveView}"]`)?.focus();
+    });
 
     function renderDorkStats() {
       dorkStatsExportCsvBtn.disabled = !dorkStatsData;
@@ -3948,6 +4011,7 @@
       const query = new URLSearchParams({
         page: String(requestedPage),
         limit: String(requestedLimit),
+        hideUnresolved: hideUnresolvedSubdomains ? "1" : "0",
       });
       const requestSeq = (subdomainsRequestSeq += 1);
       const payloadSubdomains = await api(
@@ -5171,9 +5235,25 @@
       });
     }
     if (subdomainsHideUnresolvedInput) {
-      subdomainsHideUnresolvedInput.addEventListener("change", () => {
+      subdomainsHideUnresolvedInput.addEventListener("change", async () => {
+        const previous = hideUnresolvedSubdomains;
         hideUnresolvedSubdomains = Boolean(subdomainsHideUnresolvedInput.checked);
+        subdomainsHideUnresolvedInput.disabled = true;
+        selectedSubdomainIds.clear();
         applySubdomainsSearchFilter();
+        try {
+          await refreshSubdomains(true, { page: 1 });
+          try {
+            window.localStorage.setItem(hideUnresolvedStorageKey, hideUnresolvedSubdomains ? "1" : "0");
+          } catch { /* Storage is optional; do not fail a successful filter change. */ }
+        } catch (error) {
+          hideUnresolvedSubdomains = previous;
+          subdomainsHideUnresolvedInput.checked = previous;
+          applySubdomainsSearchFilter();
+          setSubdomainMessage(friendlyError(error, "Не удалось изменить фильтр поддоменов"), "error");
+        } finally {
+          subdomainsHideUnresolvedInput.disabled = false;
+        }
       });
     }
 
@@ -5958,7 +6038,7 @@
     });
 
     clearUnresolvedBtn.addEventListener("click", async () => {
-      const confirmed = window.confirm("Удалить все субдомены без DNS-записей?");
+      const confirmed = window.confirm("Удалить из всего проекта все поддомены без сохранённых IP (A/AAAA)? Это затронет и хосты, для которых DNS-проверка ещё не выполнялась. Корневые домены сохранятся. Удаление необратимо; чтобы только скрыть строки, нажмите «Отмена» и включите «Скрыть нерезолвленные».");
       if (!confirmed) return;
 
       clearUnresolvedBtn.disabled = true;

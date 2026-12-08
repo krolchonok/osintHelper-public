@@ -208,20 +208,23 @@ async function executeRun(payload, onQueueProgress) {
       throw new RunCanceledError();
     }
 
+    const completionStage = result?.allFailed ? "All passive sources failed" : result?.partial ? "Completed with limited coverage" : "Completed";
     const successResult = db.prepare(`
       UPDATE scan_runs
-      SET status = 'SUCCESS', finished_at = ?, progress = 100, stage = 'Completed', report_json = ?
+      SET status = ?, finished_at = ?, progress = 100, stage = ?, report_json = ?, error = ?
       WHERE id = ?
-    `).run(nowIso(), result?.report ? JSON.stringify(result.report) : null, payload.runId);
+    `).run(result?.allFailed ? "FAILED" : "SUCCESS", nowIso(), completionStage,
+      result?.report ? JSON.stringify(result.report) : null,
+      result?.allFailed ? "No passive source completed successfully; see source report" : null, payload.runId);
 
     if (successResult.changes === 0) {
       return;
     }
 
-    appendRunEvent(payload.runId, { progress: 100, stage: "Completed" });
+    appendRunEvent(payload.runId, { progress: 100, stage: completionStage });
 
     if (onQueueProgress) {
-      await onQueueProgress({ progress: 100, stage: "Completed" });
+      await onQueueProgress({ progress: 100, stage: completionStage });
     }
   } catch (error) {
     if (error instanceof RunDeletedError) {

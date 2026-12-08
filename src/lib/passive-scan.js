@@ -5,9 +5,9 @@ const { config } = require("./config");
 const { getProjectScopeDomains, isHostInProjectScope } = require("./project-domains");
 const { getProviderRuntimeSettings, parseNetlasKeys } = require("./provider-settings");
 const { clampProgress, createId, nowIso } = require("./utils");
+const { createPassiveRequest, context: sourceContext, warnSource, retainHosts } = require("./passive-http");
 
-const WEB_SOURCE_TIMEOUT_MS = 15000;
-const CRTSH_TIMEOUT_MS = 35000;
+const CRTSH_TIMEOUT_MS = 45000;
 const URLSCAN_MAX_PAGES = 5;
 const URLSCAN_PAGE_SIZE = 100;
 const VIRUSTOTAL_MAX_PAGES = 8;
@@ -26,6 +26,8 @@ const DORK_HEADERS = {
 const SUPPORTED_PASSIVE_SOURCE_IDS = [
   "commoncrawl",
   "crtsh",
+  "certspotter",
+  "rapiddns",
   "hackertarget",
   "waybackarchive",
   "hudsonrock",
@@ -80,7 +82,11 @@ async function appendHttpErrorLog(entry) {
 }
 
 function inScope(host, domain) {
-  return host === domain || host.endsWith(`.${domain}`);
+  return isValidHost(host) && (host === domain || host.endsWith(`.${domain}`));
+}
+
+function isValidHost(host) {
+  return host.length <= 253 && host.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
 }
 
 function normalizeHost(value) {
@@ -92,9 +98,11 @@ function escapeRegex(value) {
 }
 
 function extractHostsFromText(text, domain) {
-  const hostRegex = new RegExp(`([a-z0-9][a-z0-9.-]*\\.${escapeRegex(domain)})`, "gi");
+  const hostRegex = new RegExp(`([a-z0-9][a-z0-9.-]*\\.${escapeRegex(domain)})(?![a-z0-9.-])`, "gi");
   const hosts = new Set();
-  for (const match of text.matchAll(hostRegex)) {
+  // Decode separators before matching; never interpret JSON \n or URL %2F as label prefixes.
+  const cleaned = String(text).replace(/\\[nrt]/g, " ").replace(/%[0-9a-f]{2}/gi, " ");
+  for (const match of cleaned.matchAll(hostRegex)) {
     const host = normalizeHost(match[1]);
     if (host && inScope(host, domain)) {
       hosts.add(host);
@@ -135,6 +143,17 @@ function tryExtractHostFromUrl(raw, domain, hostSet, depth = 0) {
       }
 
       const nestedCandidates = [nested, nested.replace(/&amp;/g, "&")];
+      // Bing /ck/a links encode their destination as "a1" + base64url.
+      // Only decode that format on Bing redirects, not arbitrary URL parameters.
+      if (
+        key === "u" &&
+        (parsed.hostname === "bing.com" || parsed.hostname.endsWith(".bing.com")) &&
+        parsed.pathname === "/ck/a" &&
+        /^a1[A-Za-z0-9_-]+={0,2}$/.test(nested)
+      ) {
+        const decoded = Buffer.from(nested.slice(2), "base64url").toString("utf8");
+        if (/^https?:\/\//i.test(decoded)) nestedCandidates.push(decoded);
+      }
       for (const nestedRaw of nestedCandidates) {
         tryExtractHostFromUrl(nestedRaw, domain, hostSet, depth + 1);
         try {
@@ -183,6 +202,21 @@ function extractHostsFromSearchHtml(text, domain) {
   }
 
   return Array.from(hosts);
+}
+
+function extractBingSearchResults(text, domain) {
+  // Do not parse the whole page: the search box, navigation and scripts echo
+  // the query, which is not evidence that a hostname appeared in the results.
+  const blocks = Array.from(String(text).matchAll(/<li\b[^>]*\bclass\s*=\s*["'][^"']*\bb_algo\b[^"']*["'][^>]*>[\s\S]*?<\/li\s*>/gi), match => match[0]);
+  const noResults = /<li\b[^>]*\bclass\s*=\s*["'][^"']*\bb_no\b[^"']*["']/i.test(text);
+  if (!blocks.length && !noResults) {
+    throw new Error("Bing search result markup missing; response cannot be verified");
+  }
+  return {
+    hosts: Array.from(new Set(blocks.flatMap(block => extractHostsFromSearchHtml(block, domain)))),
+    resultCount: blocks.length,
+    noResults: !blocks.length && noResults,
+  };
 }
 
 async function emit(onProgress, progress, stage, processed, total) {
@@ -238,7 +272,7 @@ function mergeResults(resultArrays) {
   for (const list of resultArrays) {
     for (const item of list || []) {
       const host = normalizeHost(item.host);
-      if (!host) {
+      if (!isValidHost(host)) {
         continue;
       }
 
@@ -314,89 +348,21 @@ function detectAntiBotChallenge(source, text) {
   return false;
 }
 
-async function requestText(url, options = {}) {
-  const source = options.source || "unknown";
-  const safeUrl = options.safeUrl || url;
-  const startedAt = Date.now();
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), options.timeoutMs || WEB_SOURCE_TIMEOUT_MS);
-  let loggedHttpError = false;
-  const method = String(options.method || "GET").toUpperCase();
-
-  try {
-    console.log(`[passive][request] source=${source} url=${safeUrl}`);
-    const response = await fetch(url, {
-      method,
-      redirect: "follow",
-      headers: options.headers || {},
-      body: Object.prototype.hasOwnProperty.call(options, "body") ? options.body : undefined,
-      signal: controller.signal,
-    });
-
-    console.log(
-      `[passive][response] source=${source} status=${response.status} elapsedMs=${Date.now() - startedAt} url=${safeUrl}`,
-    );
-
-    if (!response.ok) {
-      await appendHttpErrorLog({
-        source,
-        url: safeUrl,
-        status: response.status,
-        statusText: response.statusText || "",
-        elapsedMs: Date.now() - startedAt,
-      });
-      loggedHttpError = true;
-      const error = new Error(`HTTP ${response.status}`);
-      error.status = response.status;
-      throw error;
-    }
-
-    const text = await response.text();
-    if (detectAntiBotChallenge(source, text)) {
-      await appendHttpErrorLog({
-        source,
-        url: safeUrl,
-        status: response.status,
-        statusText: response.statusText || "",
-        elapsedMs: Date.now() - startedAt,
-        error: "anti_bot_challenge",
-      });
-      const error = new Error("Anti-bot challenge page");
-      error.status = response.status;
-      error.antiBot = true;
-      throw error;
-    }
-
-    return text;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.warn(
-      `[passive][error] source=${source} elapsedMs=${Date.now() - startedAt} url=${safeUrl} error=${message}`,
-    );
-    if (!loggedHttpError) {
-      await appendHttpErrorLog({
-        source,
-        url: safeUrl,
-        status: null,
-        statusText: "",
-        elapsedMs: Date.now() - startedAt,
-        error: message,
-      });
-    }
-    throw error;
-  } finally {
-    clearTimeout(timer);
-  }
-}
+const requestText = createPassiveRequest({ log: appendHttpErrorLog, detectAntiBot: detectAntiBotChallenge });
 
 async function requestJson(url, options = {}) {
   const text = await requestText(url, options);
+  let data;
   try {
-    return JSON.parse(text);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Invalid JSON response: ${message}`);
+    data = JSON.parse(text);
+  } catch {
+    throw new Error("Invalid JSON response");
   }
+  if (data?.error || (Array.isArray(data?.errors) && data.errors.length) || data?.success === false) {
+    // Do not echo provider payloads: they may contain credentials or request URLs.
+    throw new Error("Provider returned an API error");
+  }
+  return data;
 }
 
 async function fetchCrtsh(domain) {
@@ -405,7 +371,9 @@ async function fetchCrtsh(domain) {
     timeoutMs: CRTSH_TIMEOUT_MS,
     headers: DORK_HEADERS,
   });
-  const data = JSON.parse(text);
+  let data;
+  try { data = JSON.parse(text); } catch { throw new Error("Invalid crt.sh JSON response"); }
+  if (!Array.isArray(data)) throw new Error("Unexpected crt.sh response schema");
   const hosts = new Set();
 
   if (Array.isArray(data)) {
@@ -421,6 +389,45 @@ async function fetchCrtsh(domain) {
   }
 
   return Array.from(hosts).map((host) => ({ host, sources: ["crtsh"] }));
+}
+
+async function fetchCertSpotter(domain) {
+  const found = new Set();
+  let after = "";
+  for (let page = 0; page < 10; page++) {
+    const endpoint = new URL("https://api.certspotter.com/v1/issuances");
+    endpoint.searchParams.set("domain", domain);
+    endpoint.searchParams.set("include_subdomains", "true");
+    endpoint.searchParams.append("expand", "dns_names");
+    if (after) endpoint.searchParams.set("after", after);
+    const data = await requestJson(endpoint.toString(), { source: "certspotter" });
+    if (!Array.isArray(data)) throw new Error("Unexpected Cert Spotter response schema");
+    if (!data.length) break;
+    for (const row of data) {
+      for (const value of row.dns_names || []) {
+        const host = normalizeHost(String(value).replace(/^\*\./, ""));
+        if (inScope(host, domain)) found.add(host);
+      }
+    }
+    retainHosts(found, "certspotter");
+    const next = String(data[data.length - 1].id || "");
+    if (!next || next === after) { warnSource("Cert Spotter missing or repeated pagination cursor"); break; }
+    after = next;
+    if (page === 9) warnSource("Cert Spotter page limit reached (10)");
+  }
+  return Array.from(found, host => ({ host, sources: ["certspotter"] }));
+}
+
+async function fetchRapidDns(domain) {
+  const text = await requestText(`https://rapiddns.io/subdomain/${encodeURIComponent(domain)}?full=1`, { source: "rapiddns" });
+  if (!/<table\b/i.test(text)) throw new Error("Unexpected RapidDNS response (table missing)");
+  const hosts = new Set();
+  for (const match of text.matchAll(/<td\b[^>]*>\s*([^<>]+)\s*<\/td>/gi)) {
+    const host = normalizeHost(match[1]);
+    if (inScope(host, domain)) hosts.add(host);
+  }
+  warnSource("RapidDNS HTML snapshot; historical coverage and completeness are not guaranteed");
+  return Array.from(hosts, host => ({ host, sources: ["rapiddns"] }));
 }
 
 async function fetchHudsonRock(domain) {
@@ -459,7 +466,8 @@ async function fetchCommonCrawl(domain) {
     .sort((a, b) => String(b.id).localeCompare(String(a.id)))[0];
 
   const found = new Set();
-  if (!latest) return [];
+  if (!latest) throw new Error("No CommonCrawl index available");
+  warnSource("Only the latest CommonCrawl index is searched");
 
   const queryUrl = new URL(latest["cdx-api"]);
   queryUrl.searchParams.set("url", `*.${domain}`);
@@ -472,11 +480,13 @@ async function fetchCommonCrawl(domain) {
   });
   const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
   for (const line of lines) {
-    for (const host of extractHostsFromText(line, domain)) {
-      found.add(host);
-    }
+    let row;
+    try { row = JSON.parse(line); } catch { throw new Error("Invalid CommonCrawl JSON response"); }
+    tryExtractHostFromUrl(row.url, domain, found);
+    retainHosts(found, "commoncrawl");
   }
 
+  if (lines.length >= 1000) warnSource("CommonCrawl row limit reached (1000)");
   return Array.from(found).map((host) => ({ host, sources: ["commoncrawl"] }));
 }
 
@@ -491,12 +501,12 @@ async function fetchUrlscan(domain, token) {
 
     const data = await requestJson(endpoint, {
       source: "urlscan",
-      headers: {
-        "api-key": token,
-      },
+      headers: token ? { "api-key": token } : {},
     });
 
-    const results = Array.isArray(data?.results) ? data.results : [];
+    if (!Array.isArray(data?.results)) throw new Error("Unexpected urlscan response schema");
+    if (data.search_date_limit_days != null) warnSource(`urlscan history limited to ${data.search_date_limit_days} days`);
+    const results = data.results;
     if (results.length === 0) {
       break;
     }
@@ -533,8 +543,11 @@ async function fetchUrlscan(domain, token) {
       }
     }
 
+    retainHosts(found, "urlscan");
+    if (data.has_more && page === URLSCAN_MAX_PAGES - 1) warnSource("urlscan page limit reached");
     const last = results[results.length - 1];
     const sortValues = Array.isArray(last?.sort) ? last.sort : [];
+    if (data.has_more && sortValues.length === 0) warnSource("urlscan missing continuation cursor");
     if (!data?.has_more || sortValues.length === 0) {
       break;
     }
@@ -549,7 +562,9 @@ async function fetchHackerTarget(domain) {
   const text = await requestText(`https://api.hackertarget.com/hostsearch/?q=${encodeURIComponent(domain)}`, {
     source: "hackertarget",
   });
+  if (/error|API count exceeded|rate limit/i.test(text)) throw new Error("HackerTarget returned an API error or quota limit");
   const lines = text.split("\n").map((line) => line.trim()).filter(Boolean);
+  if (lines.length >= 500) warnSource("HackerTarget free response may be capped at 500 rows");
   const hosts = new Set();
 
   for (const line of lines) {
@@ -578,11 +593,10 @@ async function fetchWayback(domain) {
       // keep original line
     }
 
-    for (const host of extractHostsFromText(decoded, domain)) {
-      hosts.add(host);
-    }
+    tryExtractHostFromUrl(decoded, domain, hosts);
   }
 
+  if (lines.length >= 5000) warnSource("Wayback row limit reached (5000)");
   return Array.from(hosts).map((host) => ({ host, sources: ["waybackarchive"] }));
 }
 
@@ -658,7 +672,9 @@ async function fetchVirusTotal(domain, token) {
       }
     }
 
+    retainHosts(found, "virustotal");
     cursor = String(data?.meta?.cursor || "");
+    if (cursor && page === VIRUSTOTAL_MAX_PAGES - 1) warnSource("VirusTotal page limit reached");
     if (!cursor) {
       break;
     }
@@ -685,6 +701,8 @@ async function fetchShodan(domain, token) {
       }
     }
 
+    retainHosts(found, "shodan");
+    if (data.more && page === SHODAN_MAX_PAGES) warnSource("Shodan page limit reached");
     if (!data?.more) {
       break;
     }
@@ -715,12 +733,14 @@ async function fetchZoomEye(domain, token) {
         }
       }
 
+      retainHosts(found, "zoomeye");
+      if (page === maxPages && list.length >= 20) warnSource("ZoomEye page limit reached");
       if (list.length === 0 || list.length < 20) {
         break;
       }
     } catch (err) {
-      console.error(`[passive][zoomeye] error page=${page}:`, err.message);
-      break;
+      retainHosts(found, "zoomeye");
+      throw err;
     }
   }
 
@@ -759,8 +779,9 @@ async function fetchNetlasQuery(domain, rotator, query, found) {
           Accept: "application/json",
         },
       });
-      data = JSON.parse(raw);
-    } catch {
+      try { data = JSON.parse(raw); } catch { throw new Error("Invalid Netlas JSON response"); }
+    } catch (error) {
+      if (![401, 403, 429].includes(error.status)) { retainHosts(found, "netlas"); throw error; }
       rateLimited = true;
     }
 
@@ -774,7 +795,8 @@ async function fetchNetlasQuery(domain, rotator, query, found) {
         continue;
       }
       // Ключи кончились — если уже что-то собрали, сигнализируем о cap
-      return page > 0 && found.size > 0;
+      retainHosts(found, "netlas");
+      throw Object.assign(new Error("Netlas keys unavailable or quota exhausted"), { status: 429 });
     }
 
     attemptsLeft = rotator.count;
@@ -799,6 +821,7 @@ async function fetchNetlasQuery(domain, rotator, query, found) {
       }
     }
 
+    retainHosts(found, "netlas");
     if (items.length < NETLAS_PAGE_SIZE) break;
     if (page === NETLAS_MAX_PAGES - 1) return true;
   }
@@ -816,7 +839,8 @@ async function fetchNetlas(domain, token) {
 
   if (hitLimit) {
     for (const prefix of NETLAS_ALPHA_PREFIXES) {
-      await fetchNetlasQuery(domain, rotator, `domain:${prefix}*.${domain}`, found);
+      const prefixLimited = await fetchNetlasQuery(domain, rotator, `domain:${prefix}*.${domain}`, found);
+      if (prefixLimited) warnSource("Netlas prefix pagination limit reached");
       await new Promise((r) => setTimeout(r, 1000));
     }
   }
@@ -902,6 +926,7 @@ async function fetchSecurityTrails(domain, token) {
 
 async function fetchGoogleDorks(domain) {
   const found = new Set();
+  warnSource("Search results limited to configured page window");
   const queries = [`site:${domain}`, `site:*.${domain}`];
 
   for (const query of queries) {
@@ -917,7 +942,7 @@ async function fetchGoogleDorks(domain) {
       });
 
       for (const host of extractHostsFromSearchHtml(text, domain)) {
-        found.add(host);
+        found.add(host); retainHosts(found, "dork-google");
       }
     }
   }
@@ -927,6 +952,7 @@ async function fetchGoogleDorks(domain) {
 
 async function fetchGoogleDorksApi(domain, apiKey, cx) {
   const found = new Set();
+  warnSource("Search results limited to configured page window");
   const queries = [`site:${domain}`, `site:*.${domain}`];
 
   for (const query of queries) {
@@ -948,11 +974,11 @@ async function fetchGoogleDorksApi(domain, apiKey, cx) {
         const candidates = [item?.link, item?.formattedUrl, item?.displayLink];
         for (const value of candidates) {
           for (const host of extractHostsFromSearchHtml(String(value || ""), domain)) {
-            found.add(host);
+            found.add(host); retainHosts(found, "dork-google-api");
           }
           const host = normalizeHost(value);
           if (host && inScope(host, domain)) {
-            found.add(host);
+            found.add(host); retainHosts(found, "dork-google-api");
           }
         }
       }
@@ -964,22 +990,35 @@ async function fetchGoogleDorksApi(domain, apiKey, cx) {
 
 async function fetchBingDorks(domain) {
   const found = new Set();
-  const queries = [`site:${domain}`, `site:*.${domain}`];
+  warnSource("Search results limited to configured page window");
+  // Ordinary domain searches can surface hosts omitted by the site: operator.
+  // Extraction still restricts discovered hosts to the requested domain.
+  const queries = [`site:${domain}`, `site:*.${domain}`, domain];
 
   for (const query of queries) {
     for (let page = 0; page < DORK_MAX_PAGES; page += 1) {
-      const first = page * 50 + 1;
+      // Bing can cap HTML results at ten even when count=50 is requested.
+      // Request ten and advance by ten so page two cannot skip ranks 11–50.
+      const first = page * 10 + 1;
       const endpoint =
         `https://www.bing.com/search?q=${encodeURIComponent(query)}` +
-        `&count=50&first=${first}&setlang=en`;
+        `&count=10&first=${first}&setlang=en`;
 
       const text = await requestText(endpoint, {
         source: "dork-bing",
         headers: DORK_HEADERS,
       });
 
-      for (const host of extractHostsFromSearchHtml(text, domain)) {
-        found.add(host);
+      const parsed = extractBingSearchResults(text, domain);
+      if (parsed.noResults) {
+        warnSource(`Bing explicitly returned no results for "${query}"; browser results may differ`);
+        break;
+      }
+      if (!parsed.hosts.length) {
+        warnSource(`Bing returned search results but no in-scope hosts for "${query}"; possible index, region or network mismatch`);
+      }
+      for (const host of parsed.hosts) {
+        found.add(host); retainHosts(found, "dork-bing");
       }
     }
   }
@@ -989,6 +1028,7 @@ async function fetchBingDorks(domain) {
 
 async function fetchYandexDorks(domain) {
   const found = new Set();
+  warnSource("Search results limited to configured page window");
   const queries = [`site:${domain}`, `site:*.${domain}`];
 
   for (const query of queries) {
@@ -1003,7 +1043,7 @@ async function fetchYandexDorks(domain) {
       });
 
       for (const host of extractHostsFromSearchHtml(text, domain)) {
-        found.add(host);
+        found.add(host); retainHosts(found, "dork-yandex");
       }
     }
   }
@@ -1013,6 +1053,7 @@ async function fetchYandexDorks(domain) {
 
 async function fetchYandexDorksApi(domain, apiKey, folderId) {
   const found = new Set();
+  warnSource("Search results limited to configured page window");
   const queries = [`site:${domain}`, `site:*.${domain}`];
 
   for (const query of queries) {
@@ -1055,12 +1096,12 @@ async function fetchYandexDorksApi(domain, apiKey, folderId) {
       const urlTagRegex = /<url>([^<]+)<\/url>/gi;
       for (const match of text.matchAll(urlTagRegex)) {
         for (const host of extractHostsFromSearchHtml(String(match[1] || ""), domain)) {
-          found.add(host);
+          found.add(host); retainHosts(found, "dork-yandex-api");
         }
       }
 
       for (const host of extractHostsFromSearchHtml(text, domain)) {
-        found.add(host);
+        found.add(host); retainHosts(found, "dork-yandex-api");
       }
     }
   }
@@ -1108,6 +1149,8 @@ async function runWebPassiveScan(domain, onProgress, scanScope) {
   const baseSources = [
     { name: "commoncrawl", category: "core", fetcher: fetchCommonCrawl },
     { name: "crtsh", category: "core", fetcher: fetchCrtsh },
+    { name: "certspotter", category: "core", fetcher: fetchCertSpotter },
+    { name: "rapiddns", category: "core", fetcher: fetchRapidDns },
     { name: "hackertarget", category: "core", fetcher: fetchHackerTarget },
     { name: "waybackarchive", category: "core", fetcher: fetchWayback },
     { name: "hudsonrock", category: "core", fetcher: fetchHudsonRock },
@@ -1120,15 +1163,7 @@ async function runWebPassiveScan(domain, onProgress, scanScope) {
   sources.push({ name: "dork-bing", category: "dorks", fetcher: fetchBingDorks });
 
   const urlscanToken = getProviderToken(providerSettings, "urlscan");
-  if (urlscanToken) {
-    sources.push({
-      name: "urlscan",
-      category: "extended",
-      fetcher: (targetDomain) => fetchUrlscan(targetDomain, urlscanToken),
-    });
-  } else {
-    console.log("[passive][skip] source=urlscan reason=missing_or_disabled_token");
-  }
+  sources.push({ name: "urlscan", category: "extended", fetcher: targetDomain => fetchUrlscan(targetDomain, urlscanToken) });
 
   const bufferOverToken = getProviderToken(providerSettings, "bufferover");
   if (bufferOverToken) {
@@ -1275,6 +1310,12 @@ async function runWebPassiveScan(domain, onProgress, scanScope) {
   );
 
   const sourceReports = [];
+  const missingProviders = ["bufferover", "bevigil", "fullhunt", "virustotal", "shodan", "zoomeye", "netlas", "whoisxmlapi", "threatbook", "securitytrails", "reconeer"];
+  if (["all", "extended"].includes(scanScope)) {
+    for (const name of missingProviders) {
+      if (!getProviderToken(providerSettings, name)) sourceReports.push({ name, status: null, outcome: "skipped", count: 0, error: "missing_or_disabled_token", warnings: [], attempts: 0 });
+    }
+  }
   let completedSources = 0;
   const sourceResults = await mapWithConcurrency(
     filteredSources,
@@ -1285,16 +1326,19 @@ async function runWebPassiveScan(domain, onProgress, scanScope) {
       let error = null;
       let antiBot = false;
       let results = [];
+      const diagnostics = { domain, attempts: 0, warnings: [], retained: [] };
+      const startedAt = Date.now();
 
       try {
-        const res = await source.fetcher(domain);
+        const res = await sourceContext.run(diagnostics, () => source.fetcher(domain));
         results = Array.isArray(res) ? res : [];
         count = results.length;
       } catch (err) {
-        status = err.status || 500;
+        status = err.status ?? 0;
         error = err.message;
         antiBot = Boolean(err.antiBot);
-        results = [];
+        results = diagnostics.retained;
+        count = results.length;
       } finally {
         sourceReports.push({
           name: source.name,
@@ -1302,6 +1346,10 @@ async function runWebPassiveScan(domain, onProgress, scanScope) {
           count,
           error,
           antiBot,
+          outcome: error ? (count ? "partial" : "error") : (diagnostics.warnings.length ? "partial" : "success"),
+          warnings: diagnostics.warnings,
+          attempts: diagnostics.attempts,
+          elapsedMs: Date.now() - startedAt,
         });
 
         completedSources += 1;
@@ -1320,7 +1368,8 @@ async function runWebPassiveScan(domain, onProgress, scanScope) {
 
   return {
     results: mergeResults(sourceResults),
-    report: sourceReports,
+    report: sourceReports.sort((a, b) => a.name.localeCompare(b.name)),
+    partial: sourceReports.some(item => item.outcome !== "success"),
   };
 }
 
@@ -1377,7 +1426,7 @@ async function executePassiveScan(projectId, onProgress, scanScope = "core", opt
     await emit(onProgress, 8, `Preparing passive scan for ${domain} (${index + 1}/${domains.length})`);
     const payload = await runWebPassiveScan(domain, onProgress, webScope);
     results.push(payload.results);
-    reports.push({ domain, providers: payload.report });
+    reports.push({ domain, providers: payload.report, partial: payload.partial, mode: "passive-third-party-only", checkedAt: nowIso(), liveVerified: false });
   }
   const mergedResults = mergeResults(results);
 
@@ -1418,11 +1467,14 @@ async function executePassiveScan(projectId, onProgress, scanScope = "core", opt
     }
   }
 
-  await emit(onProgress, 98, "Passive scan completed", filtered.length, filtered.length);
-  return { found: filtered.length, report: reports };
+  const partial = reports.some(item => item.partial);
+  const allFailed = reports.every(item => item.providers.every(p => ["error", "skipped"].includes(p.outcome)));
+  await emit(onProgress, 98, allFailed ? "Passive sources failed" : partial ? "Passive scan completed with limited coverage" : "Passive scan completed", filtered.length, filtered.length);
+  return { found: filtered.length, report: reports, partial, allFailed };
 }
 
 module.exports = {
   executePassiveScan,
   SUPPORTED_PASSIVE_SOURCE_IDS,
+  _test: { runWebPassiveScan, fetchCrtsh, fetchWayback, fetchCommonCrawl, fetchUrlscan, fetchHackerTarget, fetchCertSpotter, fetchRapidDns, extractHostsFromText, extractHostsFromSearchHtml, extractBingSearchResults, mergeResults },
 };

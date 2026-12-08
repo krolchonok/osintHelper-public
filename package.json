@@ -4,6 +4,7 @@
   "description": "Recon backend on Node.js + SQLite (no MySQL/Redis)",
   "main": "src/server.js",
   "scripts": {
+    "test": "node --test test/*.test.js",
     "dev": "node --watch src/server.js",
     "start": "node src/server.js",
     "start:hot": "node src/scripts/start-hot-update.js",
