@@ -1,5 +1,5 @@
 import { render } from "preact";
-import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import "./styles.css";
 import { api, linkHandler, navigate, onRoute, onUnauthorized, toastError, fmtNum } from "./lib.js";
 import { Btn, DialogHost, Icon, Loading, Toasts } from "./ui.jsx";
@@ -62,10 +62,151 @@ function App() {
   );
 }
 
+function useTheme() {
+  const [theme, setTheme] = useState(() => document.documentElement.dataset.theme || "light");
+  const toggle = () => {
+    const next = theme === "dark" ? "light" : "dark";
+    if (next === "dark") document.documentElement.dataset.theme = "dark";
+    else delete document.documentElement.dataset.theme;
+    try {
+      localStorage.setItem("osint-theme", next);
+    } catch {
+      /* ignore */
+    }
+    setTheme(next);
+  };
+  return [theme, toggle];
+}
+
+const isActiveRun = (p) => p.lastRun && (p.lastRun.status === "RUNNING" || p.lastRun.status === "QUEUED");
+
+/** Project quick switcher: button in the top menu + popover with search (Ctrl/⌘+K). */
+function ProjectSwitcher({ projects, currentId }) {
+  const [open, setOpen] = useState(false);
+  const [filter, setFilter] = useState("");
+  const [cursor, setCursor] = useState(0);
+  const ref = useRef(null);
+  const current = (projects || []).find((p) => p.id === currentId);
+
+  const visible = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    const list = projects || [];
+    return q ? list.filter((p) => `${p.name} ${(p.domains || []).join(" ")} ${p.primaryDomain || p.domain || ""}`.toLowerCase().includes(q)) : list;
+  }, [projects, filter]);
+
+  useEffect(() => setCursor(0), [filter, open]);
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setOpen((o) => !o);
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, []);
+  useEffect(() => {
+    if (!open) return undefined;
+    const close = (e) => {
+      if (!ref.current || !ref.current.contains(e.target)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", close);
+    return () => document.removeEventListener("pointerdown", close);
+  }, [open]);
+
+  const go = (p) => {
+    setOpen(false);
+    setFilter("");
+    navigate(`/p/${p.id}`);
+  };
+  const onKeyDown = (e) => {
+    if (e.key === "Escape") setOpen(false);
+    else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setCursor((c) => Math.min(c + 1, visible.length - 1));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setCursor((c) => Math.max(c - 1, 0));
+    } else if (e.key === "Enter" && visible[cursor]) {
+      e.preventDefault();
+      go(visible[cursor]);
+    }
+  };
+
+  return (
+    <div class="switcher" ref={ref}>
+      <button
+        type="button"
+        class={`nav-link switcher-btn${open ? " on" : ""}`}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        title="Сменить проект (Ctrl+K)"
+        onClick={() => setOpen(!open)}
+      >
+        <span class="switcher-label">{current ? current.name : "Проекты"}</span>
+        <Icon name="chevron" size={14} />
+      </button>
+      {open && (
+        <div class="switcher-pop">
+          <div class="switcher-search">
+            <Icon name="search" size={14} />
+            <input
+              class="input input-bare"
+              placeholder="Найти проект или домен…"
+              aria-label="Найти проект"
+              value={filter}
+              autoFocus
+              onInput={(e) => setFilter(e.currentTarget.value)}
+              onKeyDown={onKeyDown}
+            />
+            <kbd>Esc</kbd>
+          </div>
+          <div class="switcher-list" role="listbox" aria-label="Проекты">
+            {projects === null && <Loading />}
+            {visible.map((p, i) => (
+              <a
+                key={p.id}
+                href={`/p/${p.id}`}
+                role="option"
+                aria-selected={i === cursor}
+                class={`switcher-item${i === cursor ? " cur" : ""}${p.id === currentId ? " on" : ""}`}
+                onMouseEnter={() => setCursor(i)}
+                onClick={(e) => {
+                  if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey) return;
+                  e.preventDefault();
+                  go(p);
+                }}
+              >
+                <span class="switcher-name">
+                  {isActiveRun(p) && <i class="pulse" title="Идёт задача" />}
+                  {p.name}
+                </span>
+                <span class="mono muted switcher-domain">{p.primaryDomain || p.domain || "без домена"}</span>
+                <span class="mono muted">{fmtNum(p.counts && p.counts.subdomains)}</span>
+              </a>
+            ))}
+            {projects && !visible.length && <p class="muted pad">Ничего не найдено</p>}
+          </div>
+          <a
+            href="/"
+            class="switcher-all"
+            onClick={(e) => {
+              setOpen(false);
+              linkHandler(e);
+            }}
+          >
+            Все проекты →
+          </a>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Shell({ user, route, onLogout }) {
   const [projects, setProjects] = useState(null);
-  const [filter, setFilter] = useState("");
   const isAdmin = user.role === "ADMIN";
+  const [theme, toggleTheme] = useTheme();
 
   const reloadProjects = useCallback(async () => {
     try {
@@ -79,26 +220,6 @@ function Shell({ user, route, onLogout }) {
   useEffect(() => {
     reloadProjects();
   }, []);
-
-  const visible = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    const list = projects || [];
-    if (!q) return list;
-    return list.filter((p) => `${p.name} ${(p.domains || []).join(" ")}`.toLowerCase().includes(q));
-  }, [projects, filter]);
-
-  const [theme, setTheme] = useState(() => document.documentElement.dataset.theme || "light");
-  const toggleTheme = () => {
-    const next = theme === "dark" ? "light" : "dark";
-    if (next === "dark") document.documentElement.dataset.theme = "dark";
-    else delete document.documentElement.dataset.theme;
-    try {
-      localStorage.setItem("osint-theme", next);
-    } catch {
-      /* ignore */
-    }
-    setTheme(next);
-  };
 
   const logout = async () => {
     try {
@@ -120,92 +241,53 @@ function Shell({ user, route, onLogout }) {
     page = <ProjectsPage projects={projects} reload={reloadProjects} />;
   }
 
+  const navLink = (href, name, icon, label) => (
+    <a href={href} onClick={linkHandler} class={`nav-link${route.name === name ? " on" : ""}`} aria-current={route.name === name ? "page" : undefined} title={label}>
+      <Icon name={icon} />
+      <span class="nav-text">{label}</span>
+    </a>
+  );
+
   return (
     <div class="shell">
-      <aside class="rail">
+      <header class="topbar">
         <a href="/" class="brand" onClick={linkHandler}>
           <span class="brand-mark" aria-hidden="true" />
           <span>
             OSINT<b>helper</b>
           </span>
         </a>
-        <div class="rail-search">
-          <Icon name="search" size={14} />
-          <input
-            class="input input-bare"
-            placeholder="Проекты…"
-            aria-label="Фильтр проектов"
-            value={filter}
-            onInput={(e) => setFilter(e.currentTarget.value)}
-          />
-        </div>
-        <nav class="rail-list" aria-label="Проекты">
-          {projects === null && <Loading />}
-          {visible.map((p) => {
-            const active = p.lastRun && (p.lastRun.status === "RUNNING" || p.lastRun.status === "QUEUED");
-            return (
-              <a
-                key={p.id}
-                href={`/p/${p.id}`}
-                onClick={linkHandler}
-                class={`rail-item${route.id === p.id ? " on" : ""}`}
-                aria-current={route.id === p.id ? "page" : undefined}
-              >
-                <span class="rail-name">
-                  {active && <i class="pulse" title="Идёт задача" />}
-                  {p.name}
-                </span>
-                <span class="rail-meta mono">
-                  <span>{p.primaryDomain || p.domain || "без домена"}</span>
-                  <span>{fmtNum(p.counts && p.counts.subdomains)}</span>
-                </span>
-              </a>
-            );
-          })}
-          {projects && !visible.length && <p class="muted pad">Ничего не найдено</p>}
+        <nav class="topbar-nav" aria-label="Основное меню">
+          <ProjectSwitcher projects={projects} currentId={route.name === "project" ? route.id : null} />
+          {navLink("/", "home", "list", "Все проекты")}
+          {isAdmin && navLink("/settings/providers", "providers", "dns", "Провайдеры")}
+          {isAdmin && navLink("/settings/users", "users", "edit", "Пользователи")}
         </nav>
-        <div class="rail-foot">
-          <a href="/" onClick={linkHandler} class={`rail-link${route.name === "home" ? " on" : ""}`}>
-            <Icon name="list" /> Все проекты
-          </a>
-          {isAdmin && (
-            <a href="/settings/providers" onClick={linkHandler} class={`rail-link${route.name === "providers" ? " on" : ""}`}>
-              <Icon name="dns" /> Провайдеры
-            </a>
-          )}
-          {isAdmin && (
-            <a href="/settings/users" onClick={linkHandler} class={`rail-link${route.name === "users" ? " on" : ""}`}>
-              <Icon name="edit" /> Пользователи
-            </a>
-          )}
-          <div class="rail-user">
-            <span class="mono" title={user.role}>
-              {user.login}
-            </span>
-            <span class="rail-user-actions">
-              <Btn
-                small
-                icon={theme === "dark" ? "sun" : "moon"}
-                aria-label={theme === "dark" ? "Светлая тема" : "Тёмная тема"}
-                title={theme === "dark" ? "Светлая тема" : "Тёмная тема"}
-                onClick={toggleTheme}
-              />
-              <Btn small icon="logout" aria-label="Выйти" title="Выйти" onClick={logout} />
-            </span>
-          </div>
+        <div class="topbar-user">
+          <span class="mono muted topbar-login" title={user.role}>
+            {user.login}
+          </span>
+          <Btn
+            small
+            icon={theme === "dark" ? "sun" : "moon"}
+            aria-label={theme === "dark" ? "Светлая тема" : "Тёмная тема"}
+            title={theme === "dark" ? "Светлая тема" : "Тёмная тема"}
+            onClick={toggleTheme}
+          />
+          <Btn small icon="logout" aria-label="Выйти" title="Выйти" onClick={logout} />
         </div>
-      </aside>
+      </header>
       <main class="main">{page}</main>
     </div>
   );
 }
 
-// "/" focuses the nearest search box.
+// "/" focuses the page search box.
 document.addEventListener("keydown", (e) => {
   if (e.key !== "/" || e.ctrlKey || e.metaKey || e.altKey) return;
   const tag = document.activeElement && document.activeElement.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-  const target = document.querySelector("[data-hotkey-search]") || document.querySelector(".rail-search input");
+  const target = document.querySelector("[data-hotkey-search]");
   if (target) {
     e.preventDefault();
     target.focus();
