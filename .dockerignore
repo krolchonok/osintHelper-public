@@ -1,0 +1,11 @@
+node_modules
+npm-debug.log*
+data/*.db
+data/*.db-*
+.env
+.git
+.gitignore
+venv
+reports
+web
+standalone_flutter
